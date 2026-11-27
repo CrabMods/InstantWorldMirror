@@ -205,8 +205,8 @@ public class WorldCopyService {
     // ==================== Task Classes ====================
     
     // Custom ticket type for chunk preloading
-    private static final TicketType<ChunkPos> MIRROR_PRELOAD_TICKET = 
-            TicketType.create("mirror_preload", (a, b) -> Long.compare(a.toLong(), b.toLong()), 100);
+    private static final TicketType<UUID> MIRROR_PRELOAD_TICKET =
+            TicketType.create("mirror_preload", UUID::compareTo, 100);
     
     public static class CopyTask {
         public final UUID sessionId;
@@ -231,6 +231,11 @@ public class WorldCopyService {
         // Async preloading state
         private boolean preloadingStarted = false;
         private int preloadedChunks = 0;
+        private final UUID preloadTicketOwner = UUID.randomUUID();
+        private final Set<Long> preloadedSourceChunks = new HashSet<>();
+        private final Set<Long> preloadedTargetChunks = new HashSet<>();
+        private ServerLevel preloadSourceWorld;
+        private ServerLevel preloadTargetWorld;
         private static final int PRELOAD_AHEAD = 8; // Preload 8 chunks ahead
         private PristineTerrainGenerator.Region pristineRegion;
         private boolean pristineRegionPrepared = false;
@@ -312,6 +317,11 @@ public class WorldCopyService {
          */
         public void preloadChunksAsync(ServerLevel sourceWorld, ServerLevel targetWorld) {
             if (completed) return;
+            if (preloadingStarted && (preloadSourceWorld != sourceWorld || preloadTargetWorld != targetWorld)) {
+                throw new IllegalStateException("Copy task preload worlds changed");
+            }
+            preloadSourceWorld = sourceWorld;
+            preloadTargetWorld = targetWorld;
 
             if (chunkSequence != null) {
                 for (int offset = 0; offset < PRELOAD_AHEAD; offset++) {
@@ -319,8 +329,10 @@ public class WorldCopyService {
                     if (index >= chunkSequence.size()) break;
                     long packed = chunkSequence.get(index);
                     ChunkPos chunkPos = new ChunkPos(unpackChunkX(packed), unpackChunkZ(packed));
-                    sourceWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, chunkPos, 0, chunkPos);
-                    targetWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, chunkPos, 0, chunkPos);
+                    sourceWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, chunkPos, 0, preloadTicketOwner);
+                    targetWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, chunkPos, 0, preloadTicketOwner);
+                    preloadedSourceChunks.add(chunkPos.toLong());
+                    preloadedTargetChunks.add(chunkPos.toLong());
                 }
                 preloadingStarted = true;
                 return;
@@ -334,12 +346,14 @@ public class WorldCopyService {
                 if (terrainMode == MirrorTerrainMode.COPIED) {
                     // Request source chunk async load
                     ChunkPos sourcePos = new ChunkPos(preloadX, preloadZ);
-                    sourceWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, sourcePos, 0, sourcePos);
+                    sourceWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, sourcePos, 0, preloadTicketOwner);
+                    preloadedSourceChunks.add(sourcePos.toLong());
                 }
                 
                 // Request target chunk async creation (mirror world generation is fast/void)
                 ChunkPos targetPos = new ChunkPos(preloadX, preloadZ);
-                targetWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, targetPos, 0, targetPos);
+                targetWorld.getChunkSource().addRegionTicket(MIRROR_PRELOAD_TICKET, targetPos, 0, preloadTicketOwner);
+                preloadedTargetChunks.add(targetPos.toLong());
                 
                 // Move to next chunk
                 preloadX++;
@@ -401,7 +415,7 @@ public class WorldCopyService {
         public void addBlocksCopied(int count) { totalBlocksCopied += count; }
         public boolean isCompleted() { return completed; }
         public boolean isCancelled() { return cancelled; }
-        public void cancel() { cancelled = true; completed = true; closePristineRegion(); }
+        public void cancel() { cancelled = true; completed = true; close(); }
         public int getTotalBlocksCopied() { return totalBlocksCopied; }
         public boolean isPreloadingStarted() { return preloadingStarted; }
 
@@ -453,6 +467,26 @@ public class WorldCopyService {
             }
         }
 
+        public void close() {
+            if (preloadSourceWorld != null) {
+                for (long packed : preloadedSourceChunks) {
+                    ChunkPos pos = new ChunkPos(packed);
+                    preloadSourceWorld.getChunkSource().removeRegionTicket(MIRROR_PRELOAD_TICKET, pos, 0, preloadTicketOwner);
+                }
+            }
+            if (preloadTargetWorld != null) {
+                for (long packed : preloadedTargetChunks) {
+                    ChunkPos pos = new ChunkPos(packed);
+                    preloadTargetWorld.getChunkSource().removeRegionTicket(MIRROR_PRELOAD_TICKET, pos, 0, preloadTicketOwner);
+                }
+            }
+            preloadedSourceChunks.clear();
+            preloadedTargetChunks.clear();
+            preloadSourceWorld = null;
+            preloadTargetWorld = null;
+            closePristineRegion();
+        }
+
         private void ensurePristineRegion(ServerLevel sourceWorld) {
             if (pristineRegion == null) {
                 pristineRegion = PristineTerrainGenerator.openRegion(sourceWorld, centerPos, chunkRadius);
@@ -484,7 +518,7 @@ public class WorldCopyService {
             InstantWorldMirror.LOGGER.debug("Cancelled copy task for dimension {}", dimensionIndex);
         }
         if (task != null) {
-            task.closePristineRegion();
+            task.close();
         }
         copyTasks.remove(dimensionIndex);
         
@@ -507,14 +541,14 @@ public class WorldCopyService {
             InstantWorldMirror.LOGGER.info("Cancelled persistent copy task for dimension {}", dimensionIndex);
         }
         if (task != null) {
-            task.closePristineRegion();
+            task.close();
         }
 
         synchronized (persistentCopyQueue) {
             persistentCopyQueue.removeFirstOccurrence(dimensionIndex);
         }
     }
-    
+
     public static class CleanupTask {
         public final int dimensionIndex;
         
@@ -1372,7 +1406,7 @@ public class WorldCopyService {
         if (task.isCompleted()) {
             // Remove completed task from both map and queue
             copyTasks.remove(currentDimIndex);
-            task.closePristineRegion();
+            task.close();
             synchronized (copyQueue) {
                 copyQueue.removeFirstOccurrence(currentDimIndex);
             }
@@ -1418,7 +1452,7 @@ public class WorldCopyService {
         // Check completion
         if (task.isCompleted()) {
             copyTasks.remove(currentDimIndex);
-            task.closePristineRegion();
+            task.close();
             synchronized (copyQueue) {
                 copyQueue.removeFirstOccurrence(currentDimIndex);
             }
@@ -1455,7 +1489,7 @@ public class WorldCopyService {
 
         if (task.isCompleted()) {
             persistentCopyTasks.remove(currentDimIndex);
-            task.closePristineRegion();
+            task.close();
             synchronized (persistentCopyQueue) {
                 persistentCopyQueue.removeFirstOccurrence(currentDimIndex);
             }
@@ -1490,7 +1524,7 @@ public class WorldCopyService {
 
         if (task.isCompleted()) {
             persistentCopyTasks.remove(currentDimIndex);
-            task.closePristineRegion();
+            task.close();
             synchronized (persistentCopyQueue) {
                 persistentCopyQueue.removeFirstOccurrence(currentDimIndex);
             }
@@ -3136,8 +3170,8 @@ public class WorldCopyService {
         // Save all pending modifications
         savePendingModifications();
 
-        copyTasks.values().forEach(CopyTask::closePristineRegion);
-        persistentCopyTasks.values().forEach(CopyTask::closePristineRegion);
+        copyTasks.values().forEach(CopyTask::close);
+        persistentCopyTasks.values().forEach(CopyTask::close);
         copyTasks.clear();
         persistentCopyTasks.clear();
         cleanupTasks.clear();
